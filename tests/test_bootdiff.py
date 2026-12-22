@@ -1,0 +1,310 @@
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import bootdiff
+
+
+def snap(entries):
+    return bootdiff.make_snapshot(entries)
+
+
+class TestLinuxParsers(unittest.TestCase):
+    def test_systemctl_keeps_only_enabled(self):
+        text = (
+            "ssh.service enabled enabled\n"
+            "cron.service enabled-runtime enabled\n"
+            "bluetooth.service disabled enabled\n"
+            "proc-sys-fs-binfmt_misc.automount static -\n"
+            "garbage\n"
+        )
+        self.assertEqual(
+            bootdiff.parse_systemctl_unit_files(text),
+            [("ssh.service", "enabled"), ("cron.service", "enabled-runtime")],
+        )
+
+    def test_systemd_fallback_scans_wants_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wants = Path(tmp) / "multi-user.target.wants"
+            wants.mkdir()
+            (wants / "ssh.service").symlink_to("/lib/systemd/system/ssh.service")
+            (wants / "cron.service").symlink_to("/lib/systemd/system/cron.service")
+            entries = bootdiff.systemd_entries(
+                runner=lambda cmd: None, wants_dirs=[Path(tmp)])
+        self.assertEqual([e["name"] for e in entries],
+                         ["cron.service", "ssh.service"])
+        self.assertIn("directory scan", entries[0]["value"])
+
+    def test_user_crontab(self):
+        text = (
+            "# comment\n"
+            "PATH=/usr/bin\n"
+            "0 3 * * * /usr/bin/backup --full\n"
+            "@reboot /home/user/start.sh\n"
+            "not a cron line\n"
+        )
+        entries = bootdiff.parse_crontab(text, "cron:user")
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["name"], "/usr/bin/backup --full")
+        self.assertEqual(entries[0]["value"], "0 3 * * *")
+        self.assertEqual(entries[1]["value"], "@reboot")
+
+    def test_system_crontab_has_user_column(self):
+        entries = bootdiff.parse_crontab(
+            "17 * * * * root cd / && run-parts /etc/cron.hourly\n",
+            "cron:/etc/crontab", system=True)
+        self.assertEqual(entries[0]["name"], "cd / && run-parts /etc/cron.hourly")
+        self.assertEqual(entries[0]["value"], "17 * * * * as root")
+
+    def test_cron_and_autostart_from_temp_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            etc = Path(tmp) / "etc"
+            (etc / "cron.d").mkdir(parents=True)
+            (etc / "crontab").write_text("0 0 * * * root /usr/bin/rotate\n")
+            (etc / "cron.d" / "backup").write_text(
+                "30 2 * * 1 user /usr/bin/backup\n")
+            auto = Path(tmp) / "autostart"
+            auto.mkdir()
+            (auto / "sync.desktop").write_text(
+                "[Desktop Entry]\nName=Sync\nExec=/usr/bin/sync --daemon\n")
+            (auto / "off.desktop").write_text(
+                "[Desktop Entry]\nExec=/usr/bin/off\nHidden=true\n")
+            entries = bootdiff.collect_linux(
+                runner=lambda cmd: None, etc=etc,
+                autostart_dirs=[(auto, "autostart:user")],
+                wants_dirs=[Path(tmp) / "nope"])
+        by_name = {(e["source"], e["name"]): e["value"] for e in entries}
+        self.assertEqual(by_name[("cron:/etc/crontab", "/usr/bin/rotate")],
+                         "0 0 * * * as root")
+        self.assertEqual(by_name[("cron:/etc/cron.d/backup", "/usr/bin/backup")],
+                         "30 2 * * 1 as user")
+        self.assertEqual(by_name[("autostart:user", "sync.desktop")],
+                         "/usr/bin/sync --daemon")
+        self.assertIn("[disabled]", by_name[("autostart:user", "off.desktop")])
+
+
+class FakeWinreg:
+    """Minimal winreg stand-in: dict of (hive, subkey) -> {name: value},
+    plus services under HKLM\\SYSTEM\\CurrentControlSet\\Services."""
+    HKEY_CURRENT_USER = "HKCU"
+    HKEY_LOCAL_MACHINE = "HKLM"
+
+    def __init__(self, keys, services):
+        self.keys = keys          # (hive, subkey) -> {value_name: value}
+        self.services = services  # name -> {value_name: value}
+
+    class _Key:
+        def __init__(self, fake, hive, subkey, service=None):
+            self.fake, self.hive, self.subkey, self.service = \
+                fake, hive, subkey, service
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def OpenKey(self, key, subkey):
+        if isinstance(key, self._Key) and key.service is None:
+            if subkey not in self.services:
+                raise OSError("no such service")
+            return self._Key(self, key.hive, key.subkey, service=subkey)
+        hive = key
+        if subkey.endswith(r"CurrentControlSet\Services"):
+            return self._Key(self, hive, subkey)
+        if (hive, subkey) not in self.keys:
+            raise OSError("no such key")
+        return self._Key(self, hive, subkey)
+
+    def EnumValue(self, key, index):
+        items = sorted(self.keys[(key.hive, key.subkey)].items())
+        if index >= len(items):
+            raise OSError("no more values")
+        name, value = items[index]
+        return name, value, 1
+
+    def EnumKey(self, key, index):
+        names = sorted(self.services)
+        if index >= len(names):
+            raise OSError("no more keys")
+        return names[index]
+
+    def QueryValueEx(self, key, name):
+        values = self.services[key.service]
+        if name not in values:
+            raise OSError("no such value")
+        return values[name], 4
+
+
+class TestWindowsParsers(unittest.TestCase):
+    def fake(self):
+        return FakeWinreg(
+            keys={
+                ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Run"):
+                    {"SyncApp": r'"C:\Apps\sync.exe" --tray'},
+                ("HKLM", r"Software\Microsoft\Windows\CurrentVersion\RunOnce"):
+                    {"Setup": r"C:\Temp\setup.exe"},
+            },
+            services={
+                "Spooler": {"Start": 2, "ImagePath": r"C:\Windows\spoolsv.exe"},
+                "ManualSvc": {"Start": 3, "ImagePath": r"C:\Apps\manual.exe"},
+                "NoStart": {"ImagePath": r"C:\Apps\x.exe"},
+            },
+        )
+
+    def test_registry_run_keys(self):
+        entries = bootdiff.registry_run_entries(self.fake())
+        self.assertEqual(
+            {(e["source"], e["name"]) for e in entries},
+            {("registry:HKCU\\Run", "SyncApp"),
+             ("registry:HKLM\\RunOnce", "Setup")})
+
+    def test_only_auto_start_services(self):
+        entries = bootdiff.service_entries(self.fake())
+        self.assertEqual([e["name"] for e in entries], ["Spooler"])
+        self.assertEqual(entries[0]["value"], r"C:\Windows\spoolsv.exe")
+
+    def test_schtasks_csv(self):
+        text = (
+            '"HostName","TaskName","Status","Schedule Type","Task To Run"\r\n'
+            '"PC","\\Backup","Ready","Daily","C:\\Apps\\backup.exe"\r\n'
+            '"PC","\\Updater","Disabled","Weekly","C:\\Apps\\update.exe"\r\n'
+        )
+        entries = bootdiff.parse_schtasks_csv(text)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["name"], "\\Backup")
+        self.assertIn("Daily", entries[0]["value"])
+
+    def test_sc_query_fallback_parse(self):
+        text = (
+            "SERVICE_NAME: Spooler\n"
+            "        TYPE               : 110  WIN32_OWN_PROCESS\n"
+            "        STATE              : 4  RUNNING\n"
+            "\n"
+            "SERVICE_NAME: WSearch\n"
+            "        STATE              : 1  STOPPED\n"
+        )
+        self.assertEqual(bootdiff.parse_sc_query(text),
+                         [("Spooler", "4  RUNNING"), ("WSearch", "1  STOPPED")])
+
+    def test_collect_windows_with_fakes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            startup = Path(tmp)
+            (startup / "sync.lnk").write_bytes(b"x" * 10)
+            (startup / "desktop.ini").write_text("ignore me")
+            entries = bootdiff.collect_windows(
+                winreg=self.fake(),
+                runner=lambda cmd: (
+                    '"TaskName","Status","Schedule Type","Task To Run"\n'
+                    '"\\Backup","Ready","Daily","C:\\\\backup.exe"\n'
+                    if cmd[0] == "schtasks" else None),
+                startup_dirs=[(startup, "startup-folder:user")])
+        sources = {e["source"] for e in entries}
+        self.assertIn("registry:HKCU\\Run", sources)
+        self.assertIn("service", sources)
+        self.assertIn("scheduled-task", sources)
+        self.assertIn("startup-folder:user", sources)
+        self.assertNotIn("desktop.ini", [e["name"] for e in entries])
+
+
+class TestDiff(unittest.TestCase):
+    def test_added_removed_changed(self):
+        old = snap([
+            bootdiff.entry("systemd", "ssh.service", "enabled"),
+            bootdiff.entry("cron:user", "/usr/bin/backup", "0 3 * * *"),
+            bootdiff.entry("autostart:user", "old.desktop", "/usr/bin/old"),
+        ])
+        new = snap([
+            bootdiff.entry("systemd", "ssh.service", "enabled"),
+            bootdiff.entry("cron:user", "/usr/bin/backup", "0 4 * * *"),
+            bootdiff.entry("registry:HKCU\\Run", "NewApp", r"C:\new.exe"),
+        ])
+        diff = bootdiff.diff_snapshots(old, new)
+        self.assertEqual([e["name"] for e in diff["added"]], ["NewApp"])
+        self.assertEqual([e["name"] for e in diff["removed"]], ["old.desktop"])
+        self.assertEqual(len(diff["changed"]), 1)
+        self.assertEqual(diff["changed"][0]["old_value"], "0 3 * * *")
+        self.assertEqual(diff["changed"][0]["new_value"], "0 4 * * *")
+        text = bootdiff.format_diff(diff, old, new)
+        self.assertIn("1 added, 1 removed, 1 changed", text)
+
+    def test_no_diff(self):
+        s = snap([bootdiff.entry("systemd", "ssh.service", "enabled")])
+        diff = bootdiff.diff_snapshots(s, s)
+        self.assertEqual(diff, {"added": [], "removed": [], "changed": []})
+        self.assertIn("No differences", bootdiff.format_diff(diff))
+
+    def test_duplicate_names_get_suffixed(self):
+        s = snap([
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 1 * * *"),
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 2 * * *"),
+        ])
+        self.assertEqual([e["name"] for e in s["entries"]],
+                         ["/usr/bin/x", "/usr/bin/x #2"])
+
+
+class TestCli(unittest.TestCase):
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = bootdiff.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def write_snap(self, folder, name, entries):
+        path = Path(folder) / name
+        path.write_text(json.dumps(snap(entries)))
+        return str(path)
+
+    def test_diff_exit_codes_and_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.write_snap(tmp, "a.json",
+                                [bootdiff.entry("systemd", "a.service", "enabled")])
+            b = self.write_snap(tmp, "b.json",
+                                [bootdiff.entry("systemd", "b.service", "enabled")])
+            code, out, _ = self.run_cli(["diff", a, a])
+            self.assertEqual(code, 0)
+            self.assertIn("No differences", out)
+            code, out, _ = self.run_cli(["diff", a, b])
+            self.assertEqual(code, 1)
+            self.assertIn("+ [systemd] b.service", out)
+            code, out, _ = self.run_cli(["diff", "--format", "json", a, b])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["added"][0]["name"], "b.service")
+
+    def test_show_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.write_snap(tmp, "a.json",
+                                [bootdiff.entry("systemd", "ssh.service", "enabled")])
+            code, out, _ = self.run_cli(["show", a])
+            self.assertEqual(code, 0)
+            self.assertIn("[systemd]", out)
+            self.assertIn("ssh.service", out)
+
+    def test_bad_snapshot_is_exit_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.json"
+            bad.write_text('{"nope": true}')
+            code, _, err = self.run_cli(["show", str(bad)])
+            self.assertEqual(code, 2)
+            self.assertIn("not a bootdiff snapshot", err)
+            code, _, _ = self.run_cli(["diff", str(bad), str(Path(tmp) / "missing.json")])
+            self.assertEqual(code, 2)
+
+    def test_snapshot_roundtrip(self):
+        # Live snapshot of this machine, written and read back.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = str(Path(tmp) / "live.json")
+            code, _, _ = self.run_cli(["snapshot", "-o", out_path])
+            self.assertEqual(code, 0)
+            loaded = bootdiff.load_snapshot(out_path)
+            self.assertEqual(loaded["tool"], "bootdiff")
+            self.assertIsInstance(loaded["entries"], list)
+
+
+if __name__ == "__main__":
+    unittest.main()
