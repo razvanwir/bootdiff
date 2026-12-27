@@ -248,6 +248,56 @@ class TestDiff(unittest.TestCase):
                          ["/usr/bin/x", "/usr/bin/x #2"])
 
 
+class TestDiffOnly(unittest.TestCase):
+    def full_diff(self):
+        old = snap([
+            bootdiff.entry("cron:user", "/usr/bin/backup", "0 3 * * *"),
+            bootdiff.entry("autostart:user", "old.desktop", "/usr/bin/old"),
+        ])
+        new = snap([
+            bootdiff.entry("cron:user", "/usr/bin/backup", "0 4 * * *"),
+            bootdiff.entry("autostart:user", "new.desktop", "/usr/bin/new"),
+        ])
+        return bootdiff.diff_snapshots(old, new)
+
+    def test_parse_only_defaults_to_all(self):
+        self.assertEqual(bootdiff.parse_only(None),
+                         ("added", "removed", "changed"))
+
+    def test_parse_only_normalises(self):
+        # Case/whitespace ignored, repeats dropped, canonical order.
+        self.assertEqual(bootdiff.parse_only(" Changed, added ,ADDED "),
+                         ("added", "changed"))
+        self.assertEqual(bootdiff.parse_only("removed"), ("removed",))
+
+    def test_parse_only_rejects_bad_values(self):
+        for spec in ("", ",", "added,,removed", "bogus", "added,bogus",
+                     "add", "added removed"):
+            with self.assertRaises(ValueError, msg=spec):
+                bootdiff.parse_only(spec)
+
+    def test_filter_diff_keeps_shape(self):
+        filtered = bootdiff.filter_diff(self.full_diff(), ("added",))
+        self.assertEqual([e["name"] for e in filtered["added"]],
+                         ["new.desktop"])
+        self.assertEqual(filtered["removed"], [])
+        self.assertEqual(filtered["changed"], [])
+
+    def test_format_diff_only_selected(self):
+        diff = bootdiff.filter_diff(self.full_diff(), ("added",))
+        text = bootdiff.format_diff(diff, only=("added",))
+        self.assertIn("Added (1):", text)
+        self.assertNotIn("Removed", text)
+        self.assertNotIn("Changed", text)
+        self.assertIn("Summary: 1 added", text)
+
+    def test_format_diff_empty_selection_is_not_no_differences(self):
+        diff = {"added": [], "removed": [], "changed": []}
+        self.assertEqual(
+            bootdiff.format_diff(diff, only=("added", "changed")),
+            "No added or changed entries.")
+
+
 class TestCli(unittest.TestCase):
     def run_cli(self, argv):
         out, err = io.StringIO(), io.StringIO()
@@ -275,6 +325,67 @@ class TestCli(unittest.TestCase):
             code, out, _ = self.run_cli(["diff", "--format", "json", a, b])
             self.assertEqual(code, 1)
             self.assertEqual(json.loads(out)["added"][0]["name"], "b.service")
+
+    def write_changed_pair(self, tmp):
+        a = self.write_snap(tmp, "a.json", [
+            bootdiff.entry("cron:user", "/usr/bin/backup", "0 3 * * *"),
+            bootdiff.entry("autostart:user", "old.desktop", "/usr/bin/old"),
+        ])
+        b = self.write_snap(tmp, "b.json", [
+            bootdiff.entry("cron:user", "/usr/bin/backup", "0 4 * * *"),
+            bootdiff.entry("autostart:user", "new.desktop", "/usr/bin/new"),
+        ])
+        return a, b
+
+    def test_diff_only_filters_text_and_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = self.write_changed_pair(tmp)
+            code, out, _ = self.run_cli(["diff", "--only", "added", a, b])
+            self.assertEqual(code, 1)
+            self.assertIn("+ [autostart:user] new.desktop", out)
+            self.assertNotIn("old.desktop", out)
+            self.assertNotIn("Changed", out)
+            code, out, _ = self.run_cli(
+                ["diff", "--only", "added,removed", "--format", "json", a, b])
+            self.assertEqual(code, 1)
+            data = json.loads(out)
+            self.assertEqual([e["name"] for e in data["added"]],
+                             ["new.desktop"])
+            self.assertEqual([e["name"] for e in data["removed"]],
+                             ["old.desktop"])
+            self.assertEqual(data["changed"], [])
+
+    def test_diff_only_exit_code_reflects_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = self.write_changed_pair(tmp)
+            # Added/removed exist, but only "changed" is selected and
+            # there is a changed entry: exit 1.
+            code, out, _ = self.run_cli(["diff", "--only", "changed", a, b])
+            self.assertEqual(code, 1)
+            self.assertIn("Changed (1):", out)
+            # Reverse direction still has all three kinds; use a pair
+            # with no change in the selected category instead.
+            c = self.write_snap(tmp, "c.json", [
+                bootdiff.entry("cron:user", "/usr/bin/backup", "0 3 * * *"),
+            ])
+            code, out, _ = self.run_cli(["diff", "--only", "added", a, c])
+            self.assertEqual(code, 0)
+            self.assertIn("No added entries.", out)
+            code, out, _ = self.run_cli(
+                ["diff", "--only", "added", "--format", "json", a, c])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out),
+                             {"added": [], "removed": [], "changed": []})
+
+    def test_diff_only_invalid_is_exit_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = self.write_changed_pair(tmp)
+            for spec in ("bogus", "", "added,,removed"):
+                code, out, err = self.run_cli(
+                    ["diff", "--only", spec, a, b])
+                self.assertEqual(code, 2, spec)
+                self.assertEqual(out, "")
+                self.assertIn("--only expects", err)
 
     def test_show_file(self):
         with tempfile.TemporaryDirectory() as tmp:

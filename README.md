@@ -33,6 +33,7 @@ bootdiff show                      # list autostart entries, live
 bootdiff show before.json          # list entries from a snapshot
 bootdiff diff before.json after.json           # what changed
 bootdiff diff before.json after.json --format json
+bootdiff diff --only added before.json after.json   # only new entries
 ```
 
 ### Example
@@ -55,9 +56,21 @@ Changed (1):
 Summary: 1 added, 1 removed, 1 changed
 ```
 
+`diff --only` takes a comma-separated list of categories —
+`added`, `removed`, `changed` — and reports only those (in text and
+JSON alike; unselected categories are empty lists in JSON). An
+unknown or empty category is an error. This is handy when you only
+care about new persistence, not about entries that went away:
+
+```bash
+bootdiff diff --only added,changed before.json after.json
+```
+
 Exit codes are script-friendly: `diff` exits `0` when nothing
-changed, `1` when something did, `2` on a bad/missing snapshot file.
-So a cron job or a login script can alert you:
+changed, `1` when something did, `2` on a bad/missing snapshot file
+or a bad `--only` value. With `--only`, the exit code reflects only
+the selected categories, so `--only added` exits `0` when entries
+were merely removed. So a cron job or a login script can alert you:
 
 ```bash
 bootdiff snapshot -o /tmp/now.json
@@ -88,7 +101,7 @@ Plain JSON, stable ordering, safe to commit or diff with other tools:
 {
   "tool": "bootdiff",
   "format": 1,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "created_at": "2026-12-22T10:00:00+00:00",
   "platform": "Linux-...",
   "hostname": "example-host",
@@ -108,6 +121,7 @@ between snapshots it is reported as changed.
 |---------|------|-------------|
 | `snapshot` | `-o, --output FILE` | Write JSON to FILE instead of stdout |
 | `diff OLD NEW` | `--format text\|json` | Report format (default `text`) |
+| `diff OLD NEW` | `--only added,removed,changed` | Report only these categories (comma-separated, any subset); exit code reflects only these |
 | `show [FILE]` | `--format text\|json` | Live machine if FILE is omitted |
 | `diff`, `show` | `--no-banner` | Hide the ASCII banner (already hidden when piped) |
 | any | `--version` | Print version and exit |
@@ -122,7 +136,8 @@ Tests cover the Linux parsers (systemctl, crontab, .desktop files,
 the `*.wants` fallback) against temp directory trees, the Windows
 parsers (registry Run keys, auto-start services, `schtasks` CSV,
 `sc query`) against a fake `winreg` and sample output, the diff
-logic, and the CLI including exit codes. The Windows code paths are
+logic (including `--only` filtering and its validation), and the CLI
+including exit codes. The Windows code paths are
 tested through those fakes, not on a live Windows machine.
 
 ## License

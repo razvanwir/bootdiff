@@ -23,7 +23,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # Plain ASCII on purpose: renders the same in every terminal.
 BANNER = r"""  __                __      ___  ____
@@ -434,6 +434,38 @@ def diff_snapshots(old, new):
     return {"added": added, "removed": removed, "changed": changed}
 
 
+DIFF_CATEGORIES = ("added", "removed", "changed")
+
+
+def parse_only(spec):
+    """Parse a ``--only`` value into a tuple of diff categories.
+
+    Accepts a comma-separated list such as ``"added,changed"``
+    (whitespace and case are ignored, repeats are dropped). Returns
+    the categories in canonical order, or all of them when *spec* is
+    None. Raises ValueError for an empty or unknown category.
+    """
+    if spec is None:
+        return DIFF_CATEGORIES
+    names = [part.strip().lower() for part in spec.split(",")]
+    unknown = [name for name in names if name not in DIFF_CATEGORIES]
+    if unknown:
+        raise ValueError(
+            "--only expects a comma-separated list of "
+            f"{','.join(DIFF_CATEGORIES)}; got {spec!r}")
+    return tuple(name for name in DIFF_CATEGORIES if name in names)
+
+
+def filter_diff(diff, only):
+    """Return *diff* keeping only the categories in *only*.
+
+    Unselected categories become empty lists, so the result keeps the
+    same shape (and JSON schema) as an unfiltered diff.
+    """
+    return {name: list(diff[name]) if name in only else []
+            for name in DIFF_CATEGORIES}
+
+
 def format_show(snapshot):
     lines = [
         f"host {snapshot.get('hostname', '?')}  "
@@ -450,31 +482,35 @@ def format_show(snapshot):
     return "\n".join(lines)
 
 
-def format_diff(diff, old=None, new=None):
-    total = len(diff["added"]) + len(diff["removed"]) + len(diff["changed"])
+def format_diff(diff, old=None, new=None, only=None):
+    if only is None:
+        only = DIFF_CATEGORIES
+    total = sum(len(diff[name]) for name in only)
     if total == 0:
-        return "No differences. Autostart entries are identical."
+        if tuple(only) == DIFF_CATEGORIES:
+            return "No differences. Autostart entries are identical."
+        return f"No {' or '.join(only)} entries."
     lines = []
     if old is not None and new is not None:
         lines.append(
             f"{old.get('created_at', '?')}  ->  {new.get('created_at', '?')}")
-    if diff["added"]:
+    if "added" in only and diff["added"]:
         lines.append(f"\nAdded ({len(diff['added'])}):")
         lines += [f"  + [{e['source']}] {e['name']}  =  {e['value']}"
                   for e in diff["added"]]
-    if diff["removed"]:
+    if "removed" in only and diff["removed"]:
         lines.append(f"\nRemoved ({len(diff['removed'])}):")
         lines += [f"  - [{e['source']}] {e['name']}  =  {e['value']}"
                   for e in diff["removed"]]
-    if diff["changed"]:
+    if "changed" in only and diff["changed"]:
         lines.append(f"\nChanged ({len(diff['changed'])}):")
         for e in diff["changed"]:
             lines.append(f"  ~ [{e['source']}] {e['name']}")
             lines.append(f"      old: {e['old_value']}")
             lines.append(f"      new: {e['new_value']}")
     lines.append(
-        f"\nSummary: {len(diff['added'])} added, "
-        f"{len(diff['removed'])} removed, {len(diff['changed'])} changed")
+        "\nSummary: "
+        + ", ".join(f"{len(diff[name])} {name}" for name in only))
     return "\n".join(lines)
 
 
@@ -503,6 +539,10 @@ def main(argv=None):
     p_diff.add_argument("old")
     p_diff.add_argument("new")
     p_diff.add_argument("--format", choices=("text", "json"), default="text")
+    p_diff.add_argument(
+        "--only", metavar="CATEGORIES",
+        help="only report these categories, comma-separated: "
+             "added,removed,changed (the exit code reflects only these)")
     p_diff.add_argument("--no-banner", action="store_true")
 
     p_show = sub.add_parser(
@@ -532,14 +572,15 @@ def main(argv=None):
                 print(format_show(snapshot))
             return 0
         if args.command == "diff":
+            only = parse_only(args.only)
             old, new = load_snapshot(args.old), load_snapshot(args.new)
-            diff = diff_snapshots(old, new)
+            diff = filter_diff(diff_snapshots(old, new), only)
             if args.format == "json":
                 print(json.dumps(diff, indent=2))
             else:
                 _banner(args)
-                print(format_diff(diff, old, new))
-            has_diff = any(diff[k] for k in ("added", "removed", "changed"))
+                print(format_diff(diff, old, new, only=only))
+            has_diff = any(diff[name] for name in only)
             return 1 if has_diff else 0
     except ValueError as exc:
         print(f"bootdiff: {exc}", file=sys.stderr)
