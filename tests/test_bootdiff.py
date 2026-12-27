@@ -417,5 +417,40 @@ class TestCli(unittest.TestCase):
             self.assertIsInstance(loaded["entries"], list)
 
 
+class TestQuietDiff(unittest.TestCase):
+    def test_quiet_is_one_summary_line(self):
+        old = snap([bootdiff.entry("cron:user", "/usr/bin/a", "0 3 * * *"),
+                    bootdiff.entry("cron:user", "/usr/bin/b", "0 4 * * *")])
+        new = snap([bootdiff.entry("cron:user", "/usr/bin/a", "0 5 * * *"),
+                    bootdiff.entry("cron:user", "/usr/bin/c", "@reboot")])
+        diff = bootdiff.diff_snapshots(old, new)
+        self.assertEqual(
+            bootdiff.format_diff(diff, old, new, quiet=True),
+            "Summary: 1 added, 1 removed, 1 changed")
+        self.assertEqual(
+            bootdiff.format_diff(diff, only=("added",), quiet=True),
+            "Summary: 1 added")
+        same = bootdiff.diff_snapshots(old, old)
+        self.assertEqual(bootdiff.format_diff(same, quiet=True),
+                         "Summary: 0 added, 0 removed, 0 changed")
+
+    def test_quiet_cli_keeps_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a.json", Path(tmp) / "b.json"
+            a.write_text(json.dumps(snap([])))
+            b.write_text(json.dumps(snap(
+                [bootdiff.entry("cron:user", "/usr/bin/c", "@reboot")])))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = bootdiff.main(["diff", "--quiet", str(a), str(b)])
+            self.assertEqual(code, 1)
+            self.assertEqual(out.getvalue().strip(),
+                             "Summary: 1 added, 0 removed, 0 changed")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = bootdiff.main(["diff", "--quiet", str(a), str(a)])
+            self.assertEqual(code, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

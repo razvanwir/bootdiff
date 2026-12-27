@@ -23,7 +23,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # Plain ASCII on purpose: renders the same in every terminal.
 BANNER = r"""  __                __      ___  ____
@@ -419,20 +419,26 @@ def load_snapshot(path):
 
 
 def diff_snapshots(old, new):
+    """Added/removed/changed between two snapshots, in one pass.
+
+    The union of keys is sorted once and walked once; each key lands
+    in exactly one bucket, instead of three set operations each
+    re-sorting their slice of the keys.
+    """
     old_map = {(e["source"], e["name"]): e["value"] for e in old["entries"]}
     new_map = {(e["source"], e["name"]): e["value"] for e in new["entries"]}
-    added = [entry(s, n, new_map[(s, n)])
-             for (s, n) in sorted(new_map.keys() - old_map.keys())]
-    removed = [entry(s, n, old_map[(s, n)])
-               for (s, n) in sorted(old_map.keys() - new_map.keys())]
-    changed = [
-        {"source": s, "name": n,
-         "old_value": old_map[(s, n)], "new_value": new_map[(s, n)]}
-        for (s, n) in sorted(old_map.keys() & new_map.keys())
-        if old_map[(s, n)] != new_map[(s, n)]
-    ]
+    added, removed, changed = [], [], []
+    for source, name in sorted(old_map.keys() | new_map.keys()):
+        key = (source, name)
+        if key not in old_map:
+            added.append(entry(source, name, new_map[key]))
+        elif key not in new_map:
+            removed.append(entry(source, name, old_map[key]))
+        elif old_map[key] != new_map[key]:
+            changed.append({"source": source, "name": name,
+                            "old_value": old_map[key],
+                            "new_value": new_map[key]})
     return {"added": added, "removed": removed, "changed": changed}
-
 
 DIFF_CATEGORIES = ("added", "removed", "changed")
 
@@ -482,10 +488,14 @@ def format_show(snapshot):
     return "\n".join(lines)
 
 
-def format_diff(diff, old=None, new=None, only=None):
+def format_diff(diff, old=None, new=None, only=None, quiet=False):
     if only is None:
         only = DIFF_CATEGORIES
     total = sum(len(diff[name]) for name in only)
+    if quiet:
+        # One line for scripts and cron mail: the summary, nothing else.
+        return "Summary: " + ", ".join(
+            f"{len(diff[name])} {name}" for name in only)
     if total == 0:
         if tuple(only) == DIFF_CATEGORIES:
             return "No differences. Autostart entries are identical."
@@ -543,6 +553,8 @@ def main(argv=None):
         "--only", metavar="CATEGORIES",
         help="only report these categories, comma-separated: "
              "added,removed,changed (the exit code reflects only these)")
+    p_diff.add_argument("--quiet", action="store_true",
+                        help="print only the one-line summary (exit code unchanged)")
     p_diff.add_argument("--no-banner", action="store_true")
 
     p_show = sub.add_parser(
@@ -578,8 +590,9 @@ def main(argv=None):
             if args.format == "json":
                 print(json.dumps(diff, indent=2))
             else:
-                _banner(args)
-                print(format_diff(diff, old, new, only=only))
+                if not args.quiet:
+                    _banner(args)
+                print(format_diff(diff, old, new, only=only, quiet=args.quiet))
             has_diff = any(diff[name] for name in only)
             return 1 if has_diff else 0
     except ValueError as exc:

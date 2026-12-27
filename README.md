@@ -34,6 +34,7 @@ bootdiff show before.json          # list entries from a snapshot
 bootdiff diff before.json after.json           # what changed
 bootdiff diff before.json after.json --format json
 bootdiff diff --only added before.json after.json   # only new entries
+bootdiff diff --quiet before.json after.json        # one summary line
 ```
 
 ### Example
@@ -65,6 +66,10 @@ care about new persistence, not about entries that went away:
 ```bash
 bootdiff diff --only added,changed before.json after.json
 ```
+
+`diff --quiet` prints only the summary line
+(`Summary: 1 added, 1 removed, 1 changed`) — handy in cron mail or a
+login script. The exit code is unchanged.
 
 Exit codes are script-friendly: `diff` exits `0` when nothing
 changed, `1` when something did, `2` on a bad/missing snapshot file
@@ -101,7 +106,7 @@ Plain JSON, stable ordering, safe to commit or diff with other tools:
 {
   "tool": "bootdiff",
   "format": 1,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "created_at": "2026-12-22T10:00:00+00:00",
   "platform": "Linux-...",
   "hostname": "example-host",
@@ -122,6 +127,7 @@ between snapshots it is reported as changed.
 | `snapshot` | `-o, --output FILE` | Write JSON to FILE instead of stdout |
 | `diff OLD NEW` | `--format text\|json` | Report format (default `text`) |
 | `diff OLD NEW` | `--only added,removed,changed` | Report only these categories (comma-separated, any subset); exit code reflects only these |
+| `diff OLD NEW` | `--quiet` | Print only the one-line summary; exit code unchanged |
 | `show [FILE]` | `--format text\|json` | Live machine if FILE is omitted |
 | `diff`, `show` | `--no-banner` | Hide the ASCII banner (already hidden when piped) |
 | any | `--version` | Print version and exit |
