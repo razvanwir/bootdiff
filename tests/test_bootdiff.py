@@ -212,6 +212,32 @@ class TestWindowsParsers(unittest.TestCase):
         self.assertNotIn("desktop.ini", [e["name"] for e in entries])
 
 
+class TestRegressions031(unittest.TestCase):
+    def test_malformed_entry_types_are_value_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "bad.json"
+            f.write_text(json.dumps({"entries": [
+                {"source": 1, "name": "x", "value": 2}]}))
+            with self.assertRaises(ValueError):
+                bootdiff.load_snapshot(f)
+
+    def test_sc_fallback_only_when_registry_unreadable(self):
+        class EmptyReg:
+            HKEY_CURRENT_USER = 1
+            HKEY_LOCAL_MACHINE = 2
+            @staticmethod
+            def OpenKey(*args):
+                raise OSError("no")
+        def runner(cmd):
+            if cmd[0] == "sc":
+                return "SERVICE_NAME: Foo\n        STATE : 4  RUNNING\n"
+            return None
+        entries = bootdiff.collect_windows(
+            winreg=EmptyReg, runner=runner, startup_dirs=[])
+        self.assertEqual([e["name"] for e in entries], ["Foo"])
+        self.assertIsNone(bootdiff.service_entries(EmptyReg))
+
+
 class TestDiff(unittest.TestCase):
     def test_added_removed_changed(self):
         old = snap([

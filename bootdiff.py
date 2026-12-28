@@ -23,7 +23,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 # Plain ASCII on purpose: renders the same in every terminal.
 BANNER = r"""  __                __      ___  ____
@@ -83,7 +83,7 @@ def parse_systemctl_unit_files(text):
 def systemd_entries(runner=_run, wants_dirs=None):
     """Enabled systemd units, system and (best effort) user scope."""
     entries = []
-    got_system = False
+    got = {"systemd": False, "systemd-user": False}
     for source, cmd in (
         ("systemd", ["systemctl", "list-unit-files", "--no-pager", "--no-legend"]),
         ("systemd-user",
@@ -92,27 +92,31 @@ def systemd_entries(runner=_run, wants_dirs=None):
         text = runner(cmd)
         if text is None:
             continue
-        if source == "systemd":
-            got_system = True
+        got[source] = True
         for unit, state in parse_systemctl_unit_files(text):
             entries.append(entry(source, unit, state))
-    if not got_system:
-        # No systemctl (container, chroot, non-systemd distro): an
-        # enabled unit shows up as a symlink inside a *.wants folder.
+    if not all(got.values()):
+        # systemctl missing for a scope (container, chroot, no user
+        # session): an enabled unit shows up as a symlink inside a
+        # *.wants folder. Scan only the scope(s) systemctl missed,
+        # labelled with that scope, not as system units.
         if wants_dirs is None:
             wants_dirs = [
-                Path("/etc/systemd/system"),
-                Path.home() / ".config" / "systemd" / "user",
+                ("systemd", Path("/etc/systemd/system")),
+                ("systemd-user", Path.home() / ".config" / "systemd" / "user"),
             ]
-        for base in wants_dirs:
-            if not base.is_dir():
+        elif wants_dirs and isinstance(wants_dirs[0], (str, Path)):
+            # Plain path list (tests): treat as the system scope.
+            wants_dirs = [("systemd", Path(d)) for d in wants_dirs]
+        for source, base in wants_dirs:
+            if got.get(source) or not base.is_dir():
                 continue
             for wants in sorted(base.glob("*.wants")):
                 if not wants.is_dir():
                     continue
                 for link in sorted(wants.iterdir()):
                     entries.append(entry(
-                        "systemd", link.name,
+                        source, link.name,
                         f"enabled via {wants.name} (directory scan)",
                     ))
     return entries
@@ -272,13 +276,18 @@ def registry_run_entries(winreg):
 
 
 def service_entries(winreg):
-    """Auto-start services (Start=2) from the registry."""
+    """Auto-start services (Start=2) from the registry.
+
+    Returns None when the Services key itself cannot be opened, so
+    the caller can tell "registry unreadable" apart from "readable,
+    but no auto-start services" ([]).
+    """
     entries = []
     base = r"SYSTEM\CurrentControlSet\Services"
     try:
         root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base)
     except OSError:
-        return entries
+        return None
     with root:
         i = 0
         while True:
@@ -372,7 +381,7 @@ def collect_windows(winreg=None, runner=_run, startup_dirs=None):
     entries = []
     entries += registry_run_entries(winreg)
     services = service_entries(winreg)
-    if not services:  # registry unreadable: fall back to sc query
+    if services is None:  # registry unreadable: fall back to sc query
         text = runner(["sc", "query", "type=", "service", "state=", "all"])
         if text:
             services = [entry("service", n, s) for n, s in parse_sc_query(text)]
@@ -415,6 +424,10 @@ def load_snapshot(path):
     for e in data["entries"]:
         if not isinstance(e, dict) or not {"source", "name", "value"} <= e.keys():
             raise ValueError(f"{path} has a malformed entry: {e!r}")
+        if not all(isinstance(e[k], str) for k in ("source", "name", "value")):
+            raise ValueError(
+                f"{path} has a malformed entry (source/name/value must "
+                f"be strings): {e!r}")
     return data
 
 

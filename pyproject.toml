@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bootdiff"
-version = "0.3.0"
+version = "0.3.1"
 description = "Autostart/persistence snapshot and diff: systemd, cron, XDG autostart, Windows Run keys, services, scheduled tasks"
 readme = "README.md"
 license = { text = "MIT" }

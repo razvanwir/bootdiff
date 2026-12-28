@@ -21,7 +21,7 @@ Or from a clone:
 ```bash
 git clone https://github.com/razvanwir/bootdiff.git
 cd bootdiff
-python bootdiff.py snapshot -o before.json
+python3 bootdiff.py snapshot -o before.json   # on Windows: py bootdiff.py ...
 ```
 
 ## Usage
@@ -100,13 +100,18 @@ or a locked-down account still contains everything it could see.
 
 ## Snapshot format
 
-Plain JSON, stable ordering, safe to commit or diff with other tools:
+Plain JSON with stable ordering, easy to diff with other tools.
+**Not safe to commit or share as-is:** a snapshot contains the
+hostname, cron commands, autostart `Exec` lines and registry
+values, which can include paths, usernames or tokens. Treat it
+like a config dump from that machine (the bundled `.gitignore`
+already ignores `*.json` for this reason).
 
 ```json
 {
   "tool": "bootdiff",
   "format": 1,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "created_at": "2026-12-22T10:00:00+00:00",
   "platform": "Linux-...",
   "hostname": "example-host",
@@ -132,10 +137,27 @@ between snapshots it is reported as changed.
 | `diff`, `show` | `--no-banner` | Hide the ASCII banner (already hidden when piped) |
 | any | `--version` | Print version and exit |
 
+## Limits and known issues
+
+- Coverage is the sources in the table above, not every persistence
+  mechanism: no systemd timers/sockets beyond enabled unit files,
+  no `/etc/cron.hourly`-style periodic folders, no XDG dirs beyond
+  the two listed, and on Windows no Winlogon/RunOnceEx/WMI
+  persistence. A clean diff means "nothing changed in what bootdiff
+  collects", not "this machine is clean".
+- Duplicate `(source, name)` entries (e.g. the same cron command on
+  two schedules) are kept apart with `#2`, `#3` suffixes in collect
+  order. Removing one duplicate can renumber the rest and show up
+  as a change that did not really happen. Known issue, not fixed yet.
+- `schtasks` CSV headers are matched in English; on a localized
+  Windows the scheduled-task source may come back empty.
+- The Windows paths are tested against fakes and sample output, not
+  on a live Windows machine (see Development).
+
 ## Development
 
 ```bash
-python -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v
 ```
 
 Tests cover the Linux parsers (systemctl, crontab, .desktop files,
