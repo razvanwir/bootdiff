@@ -17,13 +17,15 @@ import io
 import json
 import os
 import platform
+import re
 import socket
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 # Plain ASCII on purpose: renders the same in every terminal.
 BANNER = r"""  __                __      ___  ____
@@ -431,26 +433,63 @@ def load_snapshot(path):
     return data
 
 
-def diff_snapshots(old, new):
-    """Added/removed/changed between two snapshots, in one pass.
+_DUPLICATE_SUFFIX = re.compile(r" #(\d+)$")
 
-    The union of keys is sorted once and walked once; each key lands
-    in exactly one bucket, instead of three set operations each
-    re-sorting their slice of the keys.
+
+def _group_values(entries):
+    """Group entry values by (source, name), duplicates together.
+
+    In a snapshot, repeats of a name carry a " #2", " #3" suffix
+    (see _dedupe) in collect order. That number is not part of the
+    entry's identity: stripping it here groups all duplicates of a
+    name into one list of values. A suffixed name is only stripped
+    when the plain name is also present, so a lone entry whose real
+    name happens to end in " #2" keeps its name.
     """
-    old_map = {(e["source"], e["name"]): e["value"] for e in old["entries"]}
-    new_map = {(e["source"], e["name"]): e["value"] for e in new["entries"]}
+    present = {(e["source"], e["name"]) for e in entries}
+    groups = {}
+    for e in entries:
+        name = e["name"]
+        match = _DUPLICATE_SUFFIX.search(name)
+        if match and int(match.group(1)) >= 2:
+            base = name[:match.start()]
+            if (e["source"], base) in present:
+                name = base
+        groups.setdefault((e["source"], name), []).append(e["value"])
+    return groups
+
+
+def diff_snapshots(old, new):
+    """Added/removed/changed between two snapshots.
+
+    Entries are grouped by (source, name) with duplicate suffixes
+    stripped, and each group's values are compared as a multiset:
+    the values count, not which duplicate got which number. So the
+    same duplicates collected in a different order, or renumbered
+    after one of them was removed, do not show up as changes.
+    Values present on both sides cancel out; leftover old and new
+    values pair up (in sorted order) as "changed", and any unpaired
+    leftovers are "removed" or "added".
+    """
+    old_groups = _group_values(old["entries"])
+    new_groups = _group_values(new["entries"])
     added, removed, changed = [], [], []
-    for source, name in sorted(old_map.keys() | new_map.keys()):
+    for source, name in sorted(old_groups.keys() | new_groups.keys()):
         key = (source, name)
-        if key not in old_map:
-            added.append(entry(source, name, new_map[key]))
-        elif key not in new_map:
-            removed.append(entry(source, name, old_map[key]))
-        elif old_map[key] != new_map[key]:
+        old_count = Counter(old_groups.get(key, []))
+        new_count = Counter(new_groups.get(key, []))
+        common = old_count & new_count
+        old_values = sorted((old_count - common).elements())
+        new_values = sorted((new_count - common).elements())
+        paired = min(len(old_values), len(new_values))
+        for old_value, new_value in zip(old_values, new_values):
             changed.append({"source": source, "name": name,
-                            "old_value": old_map[key],
-                            "new_value": new_map[key]})
+                            "old_value": old_value,
+                            "new_value": new_value})
+        removed += [entry(source, name, value)
+                    for value in old_values[paired:]]
+        added += [entry(source, name, value)
+                  for value in new_values[paired:]]
     return {"added": added, "removed": removed, "changed": changed}
 
 DIFF_CATEGORIES = ("added", "removed", "changed")

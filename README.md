@@ -111,7 +111,7 @@ already ignores `*.json` for this reason).
 {
   "tool": "bootdiff",
   "format": 1,
-  "version": "0.3.1",
+  "version": "0.4.0",
   "created_at": "2026-12-22T10:00:00+00:00",
   "platform": "Linux-...",
   "hostname": "example-host",
@@ -123,7 +123,15 @@ already ignores `*.json` for this reason).
 ```
 
 An entry is identified by `(source, name)`; if the `value` differs
-between snapshots it is reported as changed.
+between snapshots it is reported as changed. When the same
+`(source, name)` occurs more than once — the same cron command on
+two schedules, say — the repeats get `#2`, `#3` suffixes in the
+snapshot so names stay unique, but `diff` compares the duplicate
+values as a group and ignores the numbering. Collecting the same
+duplicates in a different order shows no difference, and removing
+one duplicate reports only that value, not false changes for the
+renumbered rest. A duplicate value that appears or changes is
+still reported.
 
 ## Options
 
@@ -145,10 +153,6 @@ between snapshots it is reported as changed.
   the two listed, and on Windows no Winlogon/RunOnceEx/WMI
   persistence. A clean diff means "nothing changed in what bootdiff
   collects", not "this machine is clean".
-- Duplicate `(source, name)` entries (e.g. the same cron command on
-  two schedules) are kept apart with `#2`, `#3` suffixes in collect
-  order. Removing one duplicate can renumber the rest and show up
-  as a change that did not really happen. Known issue, not fixed yet.
 - `schtasks` CSV headers are matched in English; on a localized
   Windows the scheduled-task source may come back empty.
 - The Windows paths are tested against fakes and sample output, not

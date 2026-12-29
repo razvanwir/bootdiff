@@ -273,6 +273,83 @@ class TestDiff(unittest.TestCase):
         self.assertEqual([e["name"] for e in s["entries"]],
                          ["/usr/bin/x", "/usr/bin/x #2"])
 
+    def test_renumbered_duplicates_are_not_a_change(self):
+        # Same three duplicates, collected in a different order, so
+        # the #2/#3 suffixes land on different values. Nothing
+        # really changed.
+        old = snap([
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 1 * * *"),
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 2 * * *"),
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 3 * * *"),
+        ])
+        new = snap([
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 3 * * *"),
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 1 * * *"),
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 2 * * *"),
+        ])
+        self.assertEqual(bootdiff.diff_snapshots(old, new),
+                         {"added": [], "removed": [], "changed": []})
+
+    def test_removing_one_duplicate_only_reports_that_one(self):
+        # The first duplicate goes away and the rest are renumbered;
+        # only the removed value may show up, no false changes.
+        old = snap([
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 1 * * *"),
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 2 * * *"),
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 3 * * *"),
+        ])
+        new = snap([
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 2 * * *"),
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 3 * * *"),
+        ])
+        diff = bootdiff.diff_snapshots(old, new)
+        self.assertEqual(diff["added"], [])
+        self.assertEqual(diff["changed"], [])
+        self.assertEqual(
+            [(e["name"], e["value"]) for e in diff["removed"]],
+            [("/usr/bin/x", "0 1 * * *")])
+
+    def test_changed_duplicate_value_is_still_reported(self):
+        old = snap([
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 1 * * *"),
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 2 * * *"),
+        ])
+        new = snap([
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 2 * * *"),
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 5 * * *"),
+        ])
+        diff = bootdiff.diff_snapshots(old, new)
+        self.assertEqual(diff["added"], [])
+        self.assertEqual(diff["removed"], [])
+        self.assertEqual(len(diff["changed"]), 1)
+        self.assertEqual(diff["changed"][0]["name"], "/usr/bin/x")
+        self.assertEqual(diff["changed"][0]["old_value"], "0 1 * * *")
+        self.assertEqual(diff["changed"][0]["new_value"], "0 5 * * *")
+
+    def test_lone_name_ending_in_hash_number_keeps_its_name(self):
+        # No plain "/usr/bin/x" next to it, so " #2" is part of the
+        # real name, not a duplicate suffix.
+        old = snap([bootdiff.entry("cron:user", "/usr/bin/x #2", "0 1 * * *")])
+        new = snap([bootdiff.entry("cron:user", "/usr/bin/x #2", "0 2 * * *")])
+        diff = bootdiff.diff_snapshots(old, new)
+        self.assertEqual(len(diff["changed"]), 1)
+        self.assertEqual(diff["changed"][0]["name"], "/usr/bin/x #2")
+
+    def test_identical_duplicate_values_count(self):
+        # Two copies of the same value down to one is a removal.
+        old = snap([
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 1 * * *"),
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 1 * * *"),
+        ])
+        new = snap([
+            bootdiff.entry("cron:user", "/usr/bin/x", "0 1 * * *"),
+        ])
+        diff = bootdiff.diff_snapshots(old, new)
+        self.assertEqual(diff["added"], [])
+        self.assertEqual(diff["changed"], [])
+        self.assertEqual([e["value"] for e in diff["removed"]],
+                         ["0 1 * * *"])
+
 
 class TestDiffOnly(unittest.TestCase):
     def full_diff(self):
